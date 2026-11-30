@@ -1712,7 +1712,8 @@ static void ft_flush_fn(struct work_struct *w)
 		e->dying_since = jiffies;
 		spin_unlock_irqrestore(&ft_lock, fl);
 		st_del++;
-		fap_cmd(fc, 1, i, 0, 0);
+		if (fap_cmd(fc, 1, i, 0, 0))
+			pr_warn_ratelimited("fap: deactivate flow %d (flush) failed\n", i);
 	}
 	{
 		struct hlist_node *tmp;
@@ -1938,8 +1939,8 @@ static void ft_unhook(void)
 	mutex_lock(&ft_mutex);
 	for_each_core(fc)
 		for (i = 0; i < FAPF_MAX; i++)  /* binds are gone (module refs) */
-			if (fc->ft_tab[i].state == FT_ACTIVE)
-				fap_cmd(fc, 1, i, 0, 0);
+			if (fc->ft_tab[i].state == FT_ACTIVE && fap_cmd(fc, 1, i, 0, 0))
+				pr_warn_ratelimited("fap: deactivate flow %d (unhook) failed\n", i);
 	mutex_unlock(&ft_mutex);
 	eth = ft_eth;
 	WRITE_ONCE(ft_eth, NULL);

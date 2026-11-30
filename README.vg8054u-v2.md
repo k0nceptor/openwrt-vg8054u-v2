@@ -79,6 +79,9 @@ Rebase the commits onto the new tag: `git rebase --onto v25.12.N v25.12.6`.
 - DSL modem and phone ports are not supported.
 - The Wi-Fi `txpower` setting is ignored; the radio uses the power from the board's SROM data.
 - A few hundred offloaded flows per FAP core; anything beyond that takes the normal software path.
+- The FAP matches flows by arrival port and addresses only, and the four LAN jacks are one arrival
+  port to it. If you split the LAN jacks into separate networks, a wired device that forges another
+  network's address can inject packets into that network's offloaded connections.
 - If a FAP core stops answering, the other core takes over its traffic; if both stop, forwarding continues in software.
 
 ## For anyone who wants to upstream this
