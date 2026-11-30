@@ -71,4 +71,9 @@ Bugs and questions: open an issue on this repo.
 
 ## License
 
-GPL-2.0-only, like OpenWrt. Broadcom's firmware is not part of this repo and not covered.
+GPL-2.0-only, like OpenWrt. Broadcom's FAP and Wi-Fi firmware is not part of this repo and not covered.
+
+One exception to "no vendor binaries": `package/vg8054u-v2/vg8054u-v2-cferam` holds the router's
+second-stage bootloader (CFE RAM), unmodified from the stock firmware. Every image for this flash
+layout has to carry one, OpenWrt ships them for other boards in `openwrt/bcm63xx-cfe`, and the
+VG-8050 one does not accept this board's ID.

@@ -45,7 +45,8 @@ define Device/comtrend_vg-8054u-v2
   DEVICE_VARIANT := v2
   CHIP_ID := 63268
   SOC := bcm63169
-  CFE_RAM_FILE := comtrend,vg-8050/cferam.000
+  # this board's own CFE RAM, from package vg8054u-v2-cferam
+  CFE_RAM_FILE := ../vg8054u-v2-cferam/cferam.000
   CFE_RAM_JFFS2_NAME := cferam.000
   BLOCKSIZE := 128k
   PAGESIZE := 2048
