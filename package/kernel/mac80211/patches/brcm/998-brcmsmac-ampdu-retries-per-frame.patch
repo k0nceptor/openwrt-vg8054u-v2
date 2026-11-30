@@ -1,0 +1,128 @@
+Subject: [PATCH] brcmsmac: count A-MPDU retries per frame
+
+The retry counter of an unacknowledged MPDU lives in txretry[seq % 64] and
+is cleared whenever a frame with the same index is block-acked. On a busy
+link that is the frame 64 sequence numbers later, so a frame the receiver
+has already moved its window past is requeued again and again. Once it is
+2048 sequence numbers behind, the receiver takes it for a new frame, moves
+its window there and silently drops everything sent since: frames are
+still acknowledged, but nothing reaches the stack until the sequence
+numbers catch up or the station reassociates.
+
+Use the per-frame attempt count that brcms_c_ampdu_add_frame() already
+keeps in the rate table, and drop the shared array.
+
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmsmac/ampdu.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmsmac/ampdu.c
+@@ -65,8 +65,6 @@
+ /* max allowed number of mpdus in an ampdu (2 streams) */
+ #define AMPDU_NUM_MPDU		16
+ 
+-#define TX_SEQ_TO_INDEX(seq) ((seq) % AMPDU_TX_BA_MAX_WSIZE)
+-
+ /* max possible overhead per mpdu in the ampdu; 3 is for roundup if needed */
+ #define AMPDU_MAX_MPDU_OVERHEAD (FCS_LEN + DOT11_ICV_AES_LEN +\
+ 	AMPDU_DELIMITER_LEN + 3\
+@@ -803,14 +801,12 @@
+ 			      struct sk_buff *p, struct tx_status *txs,
+ 			      u32 s1, u32 s2)
+ {
+-	struct scb_ampdu *scb_ampdu;
+ 	struct brcms_c_info *wlc = ampdu->wlc;
+-	struct scb_ampdu_tid_ini *ini;
+ 	u8 bitmap[8], queue, tid;
+ 	struct d11txh *txh;
+ 	u8 *plcp;
+ 	struct ieee80211_hdr *h;
+-	u16 seq, start_seq = 0, bindex, index, mcl;
++	u16 seq, start_seq = 0, bindex, mcl;
+ 	u8 mcs = 0;
+ 	bool ba_recd = false, ack_recd = false;
+ 	u8 tot_mpdu = 0;
+@@ -825,10 +821,8 @@
+ 	memset(hole, 0, sizeof(hole));
+ #endif
+ 
+-	scb_ampdu = &scb->scb_ampdu;
+ 	tid = (u8) (p->priority);
+ 
+-	ini = &scb_ampdu->ini[tid];
+ 	retry_limit = ampdu->retry_limit_tid[tid];
+ 	memset(bitmap, 0, sizeof(bitmap));
+ 	queue = txs->frameid & TXFID_QUEUE_MASK;
+@@ -907,7 +901,6 @@
+ 			mimoantsel = le16_to_cpu(txh->ABI_MimoAntSel);
+ 		}
+ 
+-		index = TX_SEQ_TO_INDEX(seq);
+ 		ack_recd = false;
+ 		if (ba_recd) {
+ 			int block_acked;
+@@ -918,13 +911,11 @@
+ 			else
+ 				block_acked = 0;
+ 			brcms_dbg_ht(wlc->hw->d11core,
+-				     "tid %d seq %d, start_seq %d, bindex %d set %d, index %d\n",
++				     "tid %d seq %d, start_seq %d, bindex %d set %d\n",
+ 				     tid, seq, start_seq, bindex,
+-				     block_acked, index);
++				     block_acked);
+ 			/* if acked then clear bit and free packet */
+ 			if (block_acked) {
+-				ini->txretry[index] = 0;
+-
+ 				/*
+ 				 * ampdu_ack_len:
+ 				 *   number of acked aggregated frames
+@@ -945,11 +936,20 @@
+ 				ack_recd = true;
+ 			}
+ 		}
+-		/* either retransmit or send bar if ack not recd */
++		/*
++		 * Either retransmit or give up. The limit is per frame, counted
++		 * in brcms_c_ampdu_add_frame(): a frame that keeps being retried
++		 * falls ever further behind the receiver's window, and 2048
++		 * sequence numbers back it looks new again and drags the window
++		 * away from everything sent since.
++		 */
+ 		if (!ack_recd) {
+-			if (retry && (ini->txretry[index] < (int)retry_limit)) {
++			struct ieee80211_tx_rate *txrate = tx_info->status.rates;
++
++			if (retry &&
++			    txrate[0].count + txrate[1].count <= retry_limit) {
+ 				int ret;
+-				ini->txretry[index]++;
++
+ 				ret = brcms_c_txfifo(wlc, queue, p);
+ 				/*
+ 				 * We shouldn't be out of space in the DMA
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmsmac/scb.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmsmac/scb.h
+@@ -34,24 +34,10 @@
+ 
+ #define SCB_MAGIC	0xbeefcafe
+ 
+-/* structure to store per-tid state for the ampdu initiator */
+-struct scb_ampdu_tid_ini {
+-	/* tx retry count; indexed by seq modulo */
+-	u8 txretry[AMPDU_TX_BA_MAX_WSIZE];
+-};
+-
+ struct scb_ampdu {
+ 	u8 max_pdu;		/* max pdus allowed in ampdu */
+ 	u8 release;		/* # of mpdus released at a time */
+ 	u32 max_rx_ampdu_bytes;	/* max ampdu rcv length; 8k, 16k, 32k, 64k */
+-
+-	/*
+-	 * This could easily be a ini[] pointer and we keep this info in wl
+-	 * itself instead of having mac80211 hold it for us. Also could be made
+-	 * dynamic per tid instead of static.
+-	 */
+-	/* initiator info - per tid (NUMPRIO): */
+-	struct scb_ampdu_tid_ini ini[AMPDU_MAX_SCB_TID];
+ };
+ 
+ /* station control block - one per remote MAC address */
