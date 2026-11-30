@@ -1,0 +1,31 @@
+#!/bin/sh /etc/rc.common
+# /etc/init.d/fap - start the FAP hardware offload after the firewall is up.
+# Crash guard: a flag file is written before loading and removed 3 minutes later.
+# If the router froze or rebooted before that, the next boot finds the flag and
+# does NOT load the FAP (plain OpenWrt). Re-arm with: rm /etc/fap.crashguard
+START=99
+STOP=10
+GUARD=/etc/fap.crashguard
+
+start() {
+	if [ ! -e /lib/firmware/fap4ke_image.bin ]; then
+		logger -t fap "no /lib/firmware/fap4ke_image.bin (extract it from the stock firmware) - FAP stays off"
+		return 0
+	fi
+	if [ -e $GUARD ]; then
+		logger -t fap "previous FAP start did not survive 3 min - skipping (rm $GUARD to re-arm)"
+		return 0
+	fi
+	touch $GUARD; sync
+	sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory
+	modprobe fap || { rm -f $GUARD; logger -t fap "insmod failed"; return 1; }
+	fw4 reload
+	logger -t fap "FAP offload running"
+	( sleep 180; rm -f $GUARD; sync; logger -t fap "FAP stable for 3 min, crash guard cleared" ) &
+}
+
+stop() {
+	[ -d /sys/module/fap ] || return 0
+	echo 0 > /sys/module/fap/parameters/ft; fw4 reload; sleep 1
+	rmmod fap
+}

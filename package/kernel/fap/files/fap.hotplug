@@ -1,0 +1,25 @@
+#!/bin/sh
+# The firewall builds the flow offload table from the devices that exist when
+# it (re)loads, and it only reloads when a zone interface comes up. A Wi-Fi
+# interface created after that - late at boot, or after a driver reload - is
+# missing from the table, and nothing to or from Wi-Fi is offloaded.
+
+[ "$ACTION" = add ] && [ -e "/sys/class/net/$INTERFACE/phy80211" ] || exit 0
+
+# Every network interrupt lands on CPU0, where the FAP's NAPI and the Wi-Fi
+# transmit path already run. The radio's interrupt (tx status, receive) goes
+# to CPU1. Packet steering stays with OpenWrt's own service: with the
+# interrupt there, steering received frames back to CPU0 measured no better.
+if [ -e /sys/devices/system/cpu/cpu1 ]; then
+	irq=$(awk '/brcmsmac/ { print $1 + 0; exit }' /proc/interrupts)
+	[ -n "$irq" ] && echo 2 > /proc/irq/$irq/smp_affinity
+fi
+[ "$(uci -q get firewall.@defaults[0].flow_offloading)" = 1 ] || exit 0
+
+(
+	sleep 15	# let netifd put it into the bridge and any pending reload pass
+	[ -e "/sys/class/net/$INTERFACE/brport" ] || exit 0
+	nft list flowtables 2>/dev/null | grep -q "\"$INTERFACE\"" && exit 0
+	logger -t fap "$INTERFACE is not in the flow offload table: reloading the firewall"
+	fw4 -q reload
+) &

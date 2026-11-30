@@ -1,0 +1,32 @@
+#!/bin/sh
+# fapctl start | stop | status | flows     (BCM63268 FAP hardware offload)
+KO=${KO:-}
+stop_mod() {   # $1 = module name
+  P=/sys/module/$1/parameters
+  [ -d /sys/module/$1 ] || return 0
+  [ -e $P/ft ] && { echo 0 > $P/ft; fw4 reload; sleep 1; }
+  rmmod $1
+}
+stop() {
+  stop_mod fap; stop_mod fapboot   # fapboot = old test driver
+  echo "FAP stopped (plain OpenWrt)"
+}
+case "$1" in
+start)
+  shift
+  stop >/dev/null
+  sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory
+  if ! { [ -n "$KO" ] && insmod $KO "$@" || modprobe fap "$@"; }; then
+    logread | grep "fap:" | tail -3
+    exit 1
+  fi
+  fw4 reload
+  sleep 1
+  head -1 /proc/fap/stats; grep binds /proc/fap/stats ;;
+stop) stop ;;
+status)
+  cat /proc/fap/stats 2>/dev/null || { echo "FAP not loaded"; exit 1; }
+  echo "conntrack: $(grep -c HW_OFFLOAD /proc/net/nf_conntrack) in hardware, $(grep -c '\[OFFLOAD\]' /proc/net/nf_conntrack) in software" ;;
+flows) cat /proc/fap/flows ;;
+*) echo "usage: $0 start|stop|status|flows" ;;
+esac
