@@ -73,10 +73,9 @@ Rebase the commits onto the new tag: `git rebase --onto v25.12.N v25.12.6`.
 ## Known limits
 
 - Tested on two units: one as the main router on a 500/500 PPPoE (VLAN) line, one for the install,
-  first boot and return to stock in both flash slot layouts. IPv6 was not tested.
+  first boot, sysupgrade and return to stock in both flash slot layouts. IPv6 was not tested.
 - Only the O2 CZ firmware SB01-S412TO2-C02_R01_A03 was tried; the firmware cut refuses anything else.
 - DSL modem and phone ports are not supported.
-- `sysupgrade` was only used with OpenWrt in the first flash slot.
 - The Wi-Fi `txpower` setting is ignored; the radio uses the power from the board's SROM data.
 - A few hundred offloaded flows per FAP core; anything beyond that takes the normal software path.
 - If a FAP core stops answering, the other core takes over its traffic; if both stop, forwarding continues in software.
@@ -90,7 +89,7 @@ own sign-off. No need to ask. How I would rate the parts:
 | --- | --- | --- |
 | Device tree, image, LEDs, board scripts | good | drop the fork-only packages from `DEVICE_PACKAGES` first |
 | b53 port LED patch (950) | fair | belongs in Linux first |
-| bcma SHIM host (951), brcmsmac rev 22 patches | fair | belong in Linux wireless first; tested on one board |
+| bcma SHIM host (951), brcmsmac rev 22 patches | fair | belong in Linux wireless first; tested on one board model, two units |
 | `kmod-fap` | poor | needs Broadcom's firmware, was written from reverse engineering the stock driver, patches four instructions of the firmware in RAM to start the second core, and writes switch registers directly instead of going through DSA |
 
 Bugs and questions: open an issue on this repo.
