@@ -1,0 +1,13 @@
+{
+	"admin/status/fap": {
+		"title": "Packet Accelerator",
+		"order": 25,
+		"action": {
+			"type": "view",
+			"path": "fap/status"
+		},
+		"depends": {
+			"acl": [ "luci-app-fap" ]
+		}
+	}
+}

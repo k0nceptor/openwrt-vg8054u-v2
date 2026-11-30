@@ -1,0 +1,11 @@
+{
+	"luci-app-fap": {
+		"description": "Grant read access to the FAP packet accelerator status",
+		"read": {
+			"file": {
+				"/proc/fap/stats": [ "read" ],
+				"/bin/cat /proc/fap/flows": [ "exec" ]
+			}
+		}
+	}
+}

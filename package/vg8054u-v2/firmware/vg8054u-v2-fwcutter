@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""vg8054u-v2-fwcutter [-w OUTDIR] STOCK_ROOTFS
+
+Cuts the Broadcom firmware the Comtrend VG-8054u v2 needs under OpenWrt out of the
+unpacked root filesystem of its stock O2 firmware (e.g. "binwalk -e" on the
+image, or a dump of the rootfs partition):
+
+  fap4ke_image.bin                FAP packet processor firmware  (from bcmfap.ko)
+  brcm/bcm6362-0.fw, _hdr-0.fw    Wi-Fi microcode and init values (from wl.ko)
+  brcm/bcm6362-vg8054u-v2-sprom.bin  Wi-Fi SROM map for this board   (from bcm6362_map.bin)
+
+The files are Broadcom's and are not redistributable: take them from your own
+device. Every result is checked against the build the drivers were tested with;
+anything else is refused. Needs only python3.
+"""
+import getopt
+import hashlib
+import os
+import struct
+import sys
+
+FAP_KO = "lib/modules/2.6.30/extra/bcmfap.ko"
+WL_KO = "lib/modules/2.6.30/extra/wl.ko"
+SROM_MAP = "etc/wlan/bcm6362_map.bin"
+
+SHA256 = {
+    "fap4ke_image.bin": "a0b680b48196f7eb742b119a17ec29d30ef80d98ff75302bb8e6af317873aaa1",
+    "brcm/bcm6362-0.fw": "f84c1cc960afda3d13a817bd79769e9c7bffa12e1f697894b7786012677d75fa",
+    "brcm/bcm6362_hdr-0.fw": "2c897c246e5f2c58c8b933c4cb8386221b2f6822d8164b8b54c3eaa4b9db6bed",
+    "brcm/bcm6362-vg8054u-v2-sprom.bin": "bb1f3a8cd54cc9d3cca5fee8f0d7e42cab3eb1a5e4b6c67bdfe7fa3abb72be18",
+}
+
+# FAP image: section symbol -> load offset (bss is not stored, the driver zeroes it)
+FAP_LAYOUT = {"section_pentry": 0x00000, "section_text": 0x00490, "section_data": 0x1d6e0}
+FAP_SIZE = 0x1d6f0
+
+# brcmsmac firmware container (mac80211_if.c): hdr = {le32 offset, le32 len, le32 tag} per
+# blob, bin = the blobs. Tags as in ucode_loader.c; 16-19 are the core rev 22 additions.
+TAG_BOMMAJOR, TAG_BOMMINOR, TAG_BSINITVALS22, TAG_INITVALS22, TAG_UCODE22, TAG_UCODE22SZ = \
+    14, 15, 16, 17, 18, 19
+
+# SROM words the stock kernel's board parameters set for board 963169P-1861N6 (board rev,
+# PA and power settings). No MAC address: brcmsmac takes that from the device tree.
+SROM_WORDS = [  # (16-bit word index, value)
+    (2, 0x05bb), (65, 0x1204), (78, 0x0303), (79, 0x0202), (80, 0xff02), (87, 0x0315),
+    (88, 0x0315), (96, 0x2048), (97, 0xff6c), (98, 0x171a), (99, 0xfae0), (100, 0x3e40),
+    (102, 0xff15), (103, 0x1455), (104, 0xfb95), (108, 0xff28), (109, 0x1315),
+    (110, 0xfbf0), (112, 0x2048), (113, 0xffa4), (114, 0x1789), (115, 0xfb13),
+    (116, 0x3e40), (118, 0xfe87), (119, 0x110f), (120, 0xfb4b), (124, 0xff8d),
+    (125, 0x1146), (126, 0xfcd6), (161, 0x0000), (164, 0x2222), (166, 0x2222),
+    (168, 0x2222), (169, 0x4000), (171, 0x4000), (177, 0x2000), (178, 0x2222),
+    (179, 0x2000), (180, 0x2222), (185, 0x2000), (186, 0x2222), (187, 0x2000),
+    (188, 0x2222), (193, 0x2000), (194, 0x2222), (195, 0x2000), (196, 0x2222),
+    (201, 0x1111), (202, 0x2222), (203, 0x4446),
+]
+
+
+def die(msg):
+    sys.exit("vg8054u-v2-fwcutter: " + msg)
+
+
+def read(root, rel):
+    try:
+        with open(os.path.join(root, rel), "rb") as f:
+            return f.read()
+    except OSError as e:
+        die("%s: %s" % (rel, e.strerror))
+
+
+def symbols(ko, name):
+    """data objects of a 32-bit big-endian kernel module: symbol name -> bytes"""
+    if ko[:6] != b"\x7fELF\x01\x02":
+        die(name + ": not a 32-bit big-endian ELF module")
+    shoff, = struct.unpack_from(">I", ko, 0x20)
+    shentsize, shnum, _ = struct.unpack_from(">HHH", ko, 0x2e)
+    secs = [struct.unpack_from(">10I", ko, shoff + i * shentsize) for i in range(shnum)]
+    out = {}
+    for sym in secs:
+        if sym[1] != 2:                         # SHT_SYMTAB
+            continue
+        strs = secs[sym[6]][4]
+        for off in range(sym[4], sym[4] + sym[5], 16):
+            n, value, size, _, _, shndx = struct.unpack_from(">IIIBBH", ko, off)
+            if size and 0 < shndx < shnum and secs[shndx][1] == 1:      # SHT_PROGBITS
+                start = secs[shndx][4] + value
+                out[ko[strs + n:ko.index(b"\0", strs + n)].decode()] = ko[start:start + size]
+    return out
+
+
+def need(syms, name, ko):
+    if name not in syms:
+        die("%s: no %s (not the O2 VG-8054u v2 firmware?)" % (ko, name))
+    return syms[name]
+
+
+def cut_fap(root):
+    syms = symbols(read(root, FAP_KO), FAP_KO)
+    img = bytearray(FAP_SIZE)
+    for name, off in FAP_LAYOUT.items():
+        d = need(syms, name, FAP_KO)
+        img[off:off + len(d)] = d
+    return {"fap4ke_image.bin": bytes(img)}
+
+
+def cut_wlan(root):
+    syms = symbols(read(root, WL_KO), WL_KO)
+
+    def u32(name):
+        return struct.unpack(">I", need(syms, name, WL_KO)[:4])[0]
+
+    def initvals(name):                         # {be16 addr, be16 size, be32 value}, to LE
+        d, out = need(syms, name, WL_KO), b""
+        for i in range(0, len(d) - 7, 8):
+            addr, size, val = struct.unpack_from(">HHI", d, i)
+            out += struct.pack("<HHI", addr, size, val)
+            if addr == 0xffff:
+                return out
+        die("%s: %s has no end marker" % (WL_KO, name))
+
+    uc = need(syms, "d11ucode22_mimo", WL_KO)[:u32("d11ucode22_mimosz")]
+    if len(uc) % 4:
+        die(WL_KO + ": odd ucode size")
+    uc = struct.pack("<%dI" % (len(uc) // 4), *struct.unpack(">%dI" % (len(uc) // 4), uc))
+    blobs = [
+        (TAG_BSINITVALS22, initvals("d11n0bsinitvals22")),
+        (TAG_INITVALS22, initvals("d11n0initvals22")),
+        (TAG_UCODE22, uc),
+        (TAG_UCODE22SZ, struct.pack("<I", len(uc))),
+        (TAG_BOMMAJOR, struct.pack("<I", u32("d11ucode_gt15_bommajor"))),
+        (TAG_BOMMINOR, struct.pack("<I", u32("d11ucode_gt15_bomminor"))),
+    ]
+    data, hdr = b"", b""
+    for tag, b in blobs:
+        hdr += struct.pack("<III", len(data), len(b), tag)
+        data += b + b"\0" * (-len(b) % 4)
+    return {"brcm/bcm6362-0.fw": data, "brcm/bcm6362_hdr-0.fw": hdr}
+
+
+def cut_srom(root):
+    raw = read(root, SROM_MAP)
+    if len(raw) != 448:
+        die(SROM_MAP + ": not a 224-word SROM map")
+    words = list(struct.unpack(">224H", raw))
+    for i, v in SROM_WORDS:
+        words[i] = v
+    return {"brcm/bcm6362-vg8054u-v2-sprom.bin": struct.pack(">224H", *words)}
+
+
+def main():
+    try:
+        opts, args = getopt.getopt(sys.argv[1:], "hw:")
+    except getopt.GetoptError as e:
+        die(str(e))
+    out = "."
+    for o, a in opts:
+        if o == "-h":
+            print(__doc__.strip())
+            return
+        out = a
+    if len(args) != 1:
+        sys.exit(__doc__.strip())
+    files = {}
+    for cut in cut_fap, cut_wlan, cut_srom:
+        files.update(cut(args[0]))
+    for name, data in files.items():
+        if hashlib.sha256(data).hexdigest() != SHA256[name]:
+            die("%s is not the tested build (other firmware version?) - nothing written" % name)
+    for name, data in files.items():
+        path = os.path.join(out, name)
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+        print("%s (%d bytes)" % (path, len(data)))
+    print("\nCopy them to the router and reboot:\n"
+          "  scp -O -r %s/fap4ke_image.bin %s/brcm root@192.168.1.1:/lib/firmware/\n"
+          "  ssh root@192.168.1.1 reboot" % (out, out))
+
+
+if __name__ == "__main__":
+    main()
