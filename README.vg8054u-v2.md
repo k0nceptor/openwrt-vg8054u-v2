@@ -24,7 +24,8 @@ From the stock O2 firmware, no serial console needed:
 
 1. Give the PC the address 192.168.1.2/24 and connect it to a LAN port.
 2. Power off. Hold the reset pinhole, power on, keep holding for about 20 seconds.
-3. Open `http://192.168.1.1` (CFE's "Update Software" page) and upload the `...-squashfs-cfe.bin` image.
+3. Open `http://192.168.1.1` (CFE's "Update Software" page) and upload the `...-squashfs-cfe.bin` image
+   from the [releases page](https://github.com/k0nceptor/openwrt-vg8054u-v2/releases) or your own build.
 4. Wait. The router restarts by itself; the first boot can sit quiet for a few minutes.
 
 CFE writes the image into the flash slot the stock firmware is not running from, so the stock
