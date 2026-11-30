@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # fapctl start | stop | status | flows     (BCM63268 FAP hardware offload)
 KO=${KO:-}
 stop_mod() {   # $1 = module name

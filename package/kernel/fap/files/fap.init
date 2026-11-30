@@ -1,4 +1,5 @@
 #!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
 # /etc/init.d/fap - start the FAP hardware offload after the firewall is up.
 # Crash guard: a flag file is written before loading and removed 3 minutes later.
 # If the router froze or rebooted before that, the next boot finds the flag and

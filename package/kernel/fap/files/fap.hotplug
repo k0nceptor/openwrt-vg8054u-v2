@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # The firewall builds the flow offload table from the devices that exist when
 # it (re)loads, and it only reloads when a zone interface comes up. A Wi-Fi
 # interface created after that - late at boot, or after a driver reload - is

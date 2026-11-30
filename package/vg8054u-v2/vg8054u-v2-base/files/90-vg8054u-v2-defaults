@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # VG-8054u v2 first-boot defaults: FAP hardware flow offload on.
 uci -q batch <<UCI
 set firewall.@defaults[0].flow_offloading='1'

@@ -35,7 +35,7 @@ Without them the router works as plain OpenWrt: no Wi-Fi, no hardware offload.
 ## Build
 
 ```
-git clone -b vg8054u-v2-25.12 https://github.com/USER/openwrt.git && cd openwrt
+git clone -b vg8054u-v2-25.12 https://github.com/k0nceptor/openwrt-vg8054u-v2.git && cd openwrt-vg8054u-v2
 ./scripts/feeds update -a && ./scripts/feeds install -a
 echo CONFIG_TARGET_bmips=y > .config
 echo CONFIG_TARGET_bmips_bcm63268=y >> .config
@@ -46,3 +46,29 @@ make defconfig && make -j$(nproc)
 ## Newer OpenWrt releases
 
 Rebase the commits onto the new tag: `git rebase --onto v25.12.N v25.12.6`.
+
+## Known limits
+
+- Tested on one unit, as the main router on a 500/500 PPPoE (VLAN) line. IPv6 was not tested.
+- DSL modem and phone ports are not supported.
+- The Wi-Fi `txpower` setting is ignored; the radio uses the power from the board's SROM data.
+- A few hundred offloaded flows per FAP core; anything beyond that takes the normal software path.
+- If a FAP core stops answering, the other core takes over its traffic; if both stop, forwarding continues in software.
+
+## For anyone who wants to upstream this
+
+Everything here is GPL-2.0 and you are welcome to take it, rework it and submit it under your
+own sign-off. No need to ask. How I would rate the parts:
+
+| Part | Chance | Notes |
+| --- | --- | --- |
+| Device tree, image, LEDs, board scripts | good | drop the fork-only packages from `DEVICE_PACKAGES` first |
+| b53 port LED patch (950) | fair | belongs in Linux first |
+| bcma SHIM host (951), brcmsmac rev 22 patches | fair | belong in Linux wireless first; tested on one board |
+| `kmod-fap` | poor | needs Broadcom's firmware, was written from reverse engineering the stock driver, patches four instructions of the firmware in RAM to start the second core, and writes switch registers directly instead of going through DSA |
+
+Bugs and questions: open an issue on this repo.
+
+## License
+
+GPL-2.0-only, like OpenWrt. Broadcom's firmware is not part of this repo and not covered.
