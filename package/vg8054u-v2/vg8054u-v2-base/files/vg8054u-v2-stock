@@ -1,0 +1,39 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# vg8054u-v2-stock [-y]
+#
+# Back to the stock firmware without a serial console. CFE boots the flash slot whose
+# CFE RAM entry has the highest number; this erases the block holding OpenWrt's
+# entry, which leaves the stock firmware in the other slot as the only one. It only
+# works while that slot still holds the stock firmware, i.e. OpenWrt was installed
+# through CFE once. Power-cycle afterwards (a warm restart hangs the stock firmware).
+. /lib/functions.sh
+
+STOCK=/tmp/stock
+
+die() {
+	echo "vg8054u-v2-stock: $1" >&2
+	exit 1
+}
+
+other="$(find_mtd_index img2)"
+[ -n "$other" ] || other="$(find_mtd_index img1)"
+own="$(find_mtd_index cferam)"
+wfi="$(find_mtd_index wfi)"
+[ -n "$other" ] && [ -n "$own" ] && [ -n "$wfi" ] || die "unexpected flash layout"
+
+mkdir -p $STOCK
+mount -t jffs2 -o ro /dev/mtdblock$other $STOCK 2>/dev/null || die "no firmware in the other slot"
+ls $STOCK/cferam.[0-9][0-9][0-9] $STOCK/vmlinux.lz $STOCK/bin >/dev/null 2>&1
+ok=$?
+umount $STOCK
+rmdir $STOCK
+[ $ok = 0 ] || die "the other slot does not hold the stock firmware"
+
+[ "$1" = -y ] || die "OpenWrt will not boot again until it is reinstalled; run with -y to go ahead"
+
+# the offset of a sub-partition is relative to its parent, wfi
+off=$(cat /sys/class/mtd/mtd$own/offset)
+dd if=/dev/zero bs=$(cat /sys/class/mtd/mtd$wfi/erasesize) count=1 2>/dev/null | tr '\0' '\377' > /tmp/ff.bin
+mtd -q -p $off write /tmp/ff.bin wfi || die "write failed"
+echo "Done. Pull the power plug and plug it back in: the stock firmware boots."

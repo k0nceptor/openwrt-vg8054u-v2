@@ -4,7 +4,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=vg8054u-v2-base
-PKG_RELEASE:=5
+PKG_RELEASE:=6
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
@@ -19,8 +19,9 @@ endef
 define Package/vg8054u-v2-base/description
  First-boot defaults for the Comtrend VG-8054u v2 (hardware flow offload on),
  vg8054u-v2-fwcut, which cuts the FAP and Wi-Fi firmware out of the stock
- firmware left in the other flash slot on first boot, and a sysupgrade keep
- list so those files survive upgrades.
+ firmware left in the other flash slot on first boot, vg8054u-v2-stock, which
+ boots that stock firmware again, and a sysupgrade keep list so the firmware
+ files survive upgrades.
 endef
 
 define Build/Compile
@@ -32,6 +33,7 @@ define Package/vg8054u-v2-base/install
 	$(INSTALL_DATA) ./files/vg8054u-v2.keep $(1)/lib/upgrade/keep.d/vg8054u-v2
 	$(INSTALL_BIN) ./files/fwcut.init $(1)/etc/init.d/vg8054u-v2-fwcut
 	$(INSTALL_BIN) ./files/vg8054u-v2-fwcut $(1)/usr/sbin/vg8054u-v2-fwcut
+	$(INSTALL_BIN) ./files/vg8054u-v2-stock $(1)/usr/sbin/vg8054u-v2-stock
 endef
 
 $(eval $(call BuildPackage,vg8054u-v2-base))
