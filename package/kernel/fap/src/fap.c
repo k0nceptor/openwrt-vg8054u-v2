@@ -211,6 +211,7 @@ struct fap_core {
 	struct timer_list wd_timer;
 	bool timer_on, booted, dead, irq_on, steering, keep_bufs;
 	int irq, canary_bad;
+	bool cmd_stuck;			/* command queue stayed full: wd_fn falls back */
 	struct net_device *napi_dev;    /* NAPI needs a netdev; a dummy one */
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 10, 0)
 	struct net_device napi_dev_s;
@@ -298,6 +299,7 @@ static int fap_cmd(struct fap_core *fc, u32 cmd, u32 w1, u32 w2, u32 w3)
 		else
 			usleep_range(100, 200);
 	}
+	WRITE_ONCE(fc->cmd_stuck, true);
 	return -EBUSY;
 }
 
@@ -2248,6 +2250,8 @@ static void wd_fn(struct timer_list *t)
 		ft_check_stuck(fc);
 		if (wd_timeout && time_after(jiffies, fc->ka_last + wd_timeout * HZ))
 			fap_fallback(fc, "FAP keepalive lost");
+		else if (READ_ONCE(fc->cmd_stuck))
+			fap_fallback(fc, "FAP stopped taking commands");
 		else if (!fap_canaries_ok(fc)) {
 			if (++fc->canary_bad >= 2)
 				fap_fallback(fc, "FAP memory canaries damaged");
