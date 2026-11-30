@@ -1,3 +1,6 @@
+> **Unofficial fork for the Comtrend VG-8054u v2**: OpenWrt v25.12.6 plus WAN port, Wi-Fi and
+> FAP hardware offload for this router. See [README.vg8054u-v2.md](README.vg8054u-v2.md).
+
 ![OpenWrt logo](include/logo.png)
 
 OpenWrt Project is a Linux operating system targeting embedded devices. Instead
