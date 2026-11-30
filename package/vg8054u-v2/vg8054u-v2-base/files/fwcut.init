@@ -1,0 +1,28 @@
+#!/bin/sh /etc/rc.common
+# SPDX-License-Identifier: GPL-2.0-only
+# First boot after installing from the stock firmware: the O2 image is still in the
+# other flash slot (img2, or img1 when OpenWrt went into the second slot). Mount it read-only and cut the Broadcom FAP and Wi-Fi
+# firmware out of it, before the drivers load. Tried once; to retry, remove
+# /etc/vg8054u-v2-fwcut.done and reboot.
+START=09
+
+DONE=/etc/vg8054u-v2-fwcut.done
+STOCK=/tmp/stock
+
+boot() {
+	[ -e $DONE ] && return 0
+	touch $DONE
+	[ -e /lib/firmware/fap4ke_image.bin ] && [ -e /lib/firmware/brcm/bcm6362-0.fw ] && return 0
+
+	local part="$(find_mtd_index img2)"
+	[ -n "$part" ] || part="$(find_mtd_index img1)"
+	[ -n "$part" ] || return 0
+	mkdir -p $STOCK
+	if mount -t jffs2 -o ro /dev/mtdblock$part $STOCK 2>/dev/null; then
+		vg8054u-v2-fwcut $STOCK /lib/firmware >/dev/kmsg 2>&1
+		umount $STOCK
+	else
+		echo "vg8054u-v2-fwcut: no stock firmware in the other slot" >/dev/kmsg
+	fi
+	rmdir $STOCK
+}

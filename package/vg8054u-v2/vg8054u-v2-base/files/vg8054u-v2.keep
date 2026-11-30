@@ -2,3 +2,4 @@
 /lib/firmware/brcm/bcm6362-0.fw
 /lib/firmware/brcm/bcm6362_hdr-0.fw
 /lib/firmware/brcm/bcm6362-vg8054u-v2-sprom.bin
+/etc/vg8054u-v2-fwcut.done

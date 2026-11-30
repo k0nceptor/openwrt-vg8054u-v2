@@ -1,0 +1,182 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: GPL-2.0-only
+// vg8054u-v2-fwcut STOCK_ROOTFS OUTDIR
+//
+// On-router twin of package/vg8054u-v2/firmware/vg8054u-v2-fwcutter: cuts the Broadcom
+// FAP firmware, Wi-Fi microcode and SROM map out of the stock O2 root filesystem
+// (the other firmware slot, mounted read-only). Every result is checked against the
+// tested build; on any mismatch nothing is written.
+'use strict';
+import { readfile, writefile, mkdir } from 'fs';
+import { sha256 } from 'digest';
+
+const FAP_KO = 'lib/modules/2.6.30/extra/bcmfap.ko';
+const WL_KO = 'lib/modules/2.6.30/extra/wl.ko';
+const SROM_MAP = 'etc/wlan/bcm6362_map.bin';
+
+const SHA256 = {
+	'fap4ke_image.bin': 'a0b680b48196f7eb742b119a17ec29d30ef80d98ff75302bb8e6af317873aaa1',
+	'brcm/bcm6362-0.fw': 'f84c1cc960afda3d13a817bd79769e9c7bffa12e1f697894b7786012677d75fa',
+	'brcm/bcm6362_hdr-0.fw': '2c897c246e5f2c58c8b933c4cb8386221b2f6822d8164b8b54c3eaa4b9db6bed',
+	'brcm/bcm6362-vg8054u-v2-sprom.bin': 'bb1f3a8cd54cc9d3cca5fee8f0d7e42cab3eb1a5e4b6c67bdfe7fa3abb72be18',
+};
+
+// FAP image: section symbol -> load offset (bss is not stored, the driver zeroes it)
+const FAP_LAYOUT = { section_pentry: 0x00000, section_text: 0x00490, section_data: 0x1d6e0 };
+const FAP_SIZE = 0x1d6f0;
+
+// brcmsmac firmware container tags (ucode_loader.c; 16-19 are the core rev 22 additions)
+const TAG_BOMMAJOR = 14, TAG_BOMMINOR = 15, TAG_BSINITVALS22 = 16, TAG_INITVALS22 = 17,
+      TAG_UCODE22 = 18, TAG_UCODE22SZ = 19;
+
+// SROM words the stock kernel's board parameters set for board 963169P-1861N6
+const SROM_WORDS = [
+	[2, 0x05bb], [65, 0x1204], [78, 0x0303], [79, 0x0202], [80, 0xff02], [87, 0x0315],
+	[88, 0x0315], [96, 0x2048], [97, 0xff6c], [98, 0x171a], [99, 0xfae0], [100, 0x3e40],
+	[102, 0xff15], [103, 0x1455], [104, 0xfb95], [108, 0xff28], [109, 0x1315],
+	[110, 0xfbf0], [112, 0x2048], [113, 0xffa4], [114, 0x1789], [115, 0xfb13],
+	[116, 0x3e40], [118, 0xfe87], [119, 0x110f], [120, 0xfb4b], [124, 0xff8d],
+	[125, 0x1146], [126, 0xfcd6], [161, 0x0000], [164, 0x2222], [166, 0x2222],
+	[168, 0x2222], [169, 0x4000], [171, 0x4000], [177, 0x2000], [178, 0x2222],
+	[179, 0x2000], [180, 0x2222], [185, 0x2000], [186, 0x2222], [187, 0x2000],
+	[188, 0x2222], [193, 0x2000], [194, 0x2222], [195, 0x2000], [196, 0x2222],
+	[201, 0x1111], [202, 0x2222], [203, 0x4446],
+];
+
+function die(msg) {
+	warn(`vg8054u-v2-fwcut: ${msg}\n`);
+	exit(1);
+}
+
+function be16(s, o) { return (ord(s, o) << 8) | ord(s, o + 1); }
+function be32(s, o) { return be16(s, o) * 65536 + be16(s, o + 2); }
+function zeros(n) {
+	let z = chr(0);
+	while (length(z) < n)
+		z += z;
+	return substr(z, 0, n);
+}
+function le16(v) { return chr(v & 0xff, (v >> 8) & 0xff); }
+function le32(v) { return chr(v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff); }
+
+function load(root, rel) {
+	let d = readfile(`${root}/${rel}`);
+	if (d == null)
+		die(`${rel}: cannot read`);
+	return d;
+}
+
+// data objects of a 32-bit big-endian kernel module: wanted symbol name -> bytes
+function symbols(ko, name, want) {
+	if (substr(ko, 0, 6) != '\x7fELF\x01\x02')
+		die(`${name}: not a 32-bit big-endian ELF module`);
+	let shoff = be32(ko, 0x20), shentsize = be16(ko, 0x2e), shnum = be16(ko, 0x30);
+	let sec = (i, f) => be32(ko, shoff + i * shentsize + f * 4);
+	let out = {};
+	for (let s = 0; s < shnum; s++) {
+		if (sec(s, 1) != 2)			// SHT_SYMTAB
+			continue;
+		let strs = sec(sec(s, 6), 4), start = sec(s, 4), end = start + sec(s, 5);
+		for (let off = start; off < end; off += 16) {
+			let size = be32(ko, off + 8), shndx = be16(ko, off + 14);
+			if (!size || !shndx || shndx >= shnum)
+				continue;
+			let n = strs + be32(ko, off);
+			for (let w in want) {
+				if (substr(ko, n, length(w) + 1) != w + chr(0) || sec(shndx, 1) != 1)
+					continue;
+				out[w] = substr(ko, sec(shndx, 4) + be32(ko, off + 4), size);
+			}
+		}
+	}
+	for (let w in want)
+		if (out[w] == null)
+			die(`${name}: no ${w} (not the O2 VG-8054u v2 firmware?)`);
+	return out;
+}
+
+function cut_fap(root, files) {
+	let syms = symbols(load(root, FAP_KO), FAP_KO, keys(FAP_LAYOUT));
+	let parts = [], pos = 0;
+	for (let name in sort(keys(FAP_LAYOUT), (a, b) => FAP_LAYOUT[a] - FAP_LAYOUT[b])) {
+		let off = FAP_LAYOUT[name];
+		if (off < pos)
+			die(`${FAP_KO}: ${name} overlaps`);
+		push(parts, zeros(off - pos), syms[name]);
+		pos = off + length(syms[name]);
+	}
+	if (pos > FAP_SIZE)
+		die(`${FAP_KO}: image too large`);
+	push(parts, zeros(FAP_SIZE - pos));
+	files['fap4ke_image.bin'] = join('', parts);
+}
+
+function cut_wlan(root, files) {
+	let syms = symbols(load(root, WL_KO), WL_KO, ['d11n0bsinitvals22', 'd11n0initvals22',
+		'd11ucode22_mimo', 'd11ucode22_mimosz', 'd11ucode_gt15_bommajor', 'd11ucode_gt15_bomminor']);
+
+	function initvals(name) {		// {be16 addr, be16 size, be32 value}, to LE
+		let d = syms[name], out = [];
+		for (let i = 0; i + 8 <= length(d); i += 8) {
+			let addr = be16(d, i);
+			push(out, le16(addr), le16(be16(d, i + 2)), le32(be32(d, i + 4)));
+			if (addr == 0xffff)
+				return join('', out);
+		}
+		die(`${WL_KO}: ${name} has no end marker`);
+	}
+
+	let n = be32(syms.d11ucode22_mimosz, 0), src = syms.d11ucode22_mimo, uc = [];
+	if (n % 4 || n > length(src))
+		die(`${WL_KO}: bad ucode size`);
+	for (let i = 0; i < n; i += 4)
+		push(uc, chr(ord(src, i + 3), ord(src, i + 2), ord(src, i + 1), ord(src, i)));
+	uc = join('', uc);
+
+	let blobs = [
+		[TAG_BSINITVALS22, initvals('d11n0bsinitvals22')],
+		[TAG_INITVALS22, initvals('d11n0initvals22')],
+		[TAG_UCODE22, uc],
+		[TAG_UCODE22SZ, le32(length(uc))],
+		[TAG_BOMMAJOR, le32(be32(syms.d11ucode_gt15_bommajor, 0))],
+		[TAG_BOMMINOR, le32(be32(syms.d11ucode_gt15_bomminor, 0))],
+	];
+	let data = [], hdr = [], pos = 0;
+	for (let b in blobs) {
+		let len = length(b[1]), pad = (4 - len % 4) % 4;
+		push(hdr, le32(pos), le32(len), le32(b[0]));
+		push(data, b[1], zeros(pad));
+		pos += len + pad;
+	}
+	files['brcm/bcm6362-0.fw'] = join('', data);
+	files['brcm/bcm6362_hdr-0.fw'] = join('', hdr);
+}
+
+function cut_srom(root, files) {
+	let raw = load(root, SROM_MAP);
+	if (length(raw) != 448)
+		die(`${SROM_MAP}: not a 224-word SROM map`);
+	let words = [];
+	for (let i = 0; i < 224; i++)
+		push(words, be16(raw, i * 2));
+	for (let w in SROM_WORDS)
+		words[w[0]] = w[1];
+	files['brcm/bcm6362-vg8054u-v2-sprom.bin'] = join('', map(words, w => chr(w >> 8, w & 0xff)));
+}
+
+if (length(ARGV) != 2)
+	die('usage: vg8054u-v2-fwcut STOCK_ROOTFS OUTDIR');
+
+let root = ARGV[0], out = ARGV[1], files = {};
+cut_fap(root, files);
+cut_wlan(root, files);
+cut_srom(root, files);
+for (let name, data in files)
+	if (sha256(data) != SHA256[name])
+		die(`${name} is not the tested build (other firmware version?) - nothing written`);
+mkdir(`${out}/brcm`);
+for (let name, data in files) {
+	if (writefile(`${out}/${name}`, data) != length(data))
+		die(`${out}/${name}: write failed`);
+	print(`${out}/${name} (${length(data)} bytes)\n`);
+}
