@@ -1,0 +1,587 @@
+Subject: [PATCH] bcma: add a SHIM host for the BCM63268/BCM6362 on-chip WLAN
+
+The 2.4 GHz WLAN block of the BCM63268 family sits on a big-endian AXI
+backplane behind a SoC SHIM (power, clock, core reset) instead of PCI.
+Bring it up when the device tree declares "brcm,bcm63268-wlan-shim",
+scan its mini-EROM and register the bus with an on-board SPROM image.
+---
+diff -ruN a/drivers/bcma/Makefile b/drivers/bcma/Makefile
+--- a/drivers/bcma/Makefile	2026-11-24 00:46:54.236768724 +0100
++++ b/drivers/bcma/Makefile	2026-11-24 00:46:54.280552958 +0100
+@@ -14,6 +14,7 @@
+ bcma-$(CONFIG_BCMA_FALLBACK_SPROM)	+= fallback-sprom.o
+ bcma-$(CONFIG_BCMA_HOST_PCI)		+= host_pci.o
+ bcma-$(CONFIG_BCMA_HOST_SOC)		+= host_soc.o
++bcma-y					+= host_shim.o
+ obj-$(CONFIG_BCMA)			+= bcma.o
+ 
+ ccflags-$(CONFIG_BCMA_DEBUG)		:= -DDEBUG
+diff -ruN a/drivers/bcma/bcma_private.h b/drivers/bcma/bcma_private.h
+--- a/drivers/bcma/bcma_private.h	2026-11-24 00:46:54.236954020 +0100
++++ b/drivers/bcma/bcma_private.h	2026-11-24 00:46:54.286734744 +0100
+@@ -44,6 +44,17 @@
+ 
+ /* sprom.c */
+ int bcma_sprom_get(struct bcma_bus *bus);
++void bcma_sprom_extract_r8(struct bcma_bus *bus, const u16 *sprom);
++
++/* host_shim.c (on-chip WLAN of BCM63268/BCM6362 behind a SoC SHIM) */
++extern const struct bcma_host_ops bcma_shim_ops;
++int bcma_host_shim_init(void);
++void bcma_host_shim_exit(void);
++unsigned int bcma_shim_irq(struct bcma_bus *bus);
++static inline bool bcma_is_shim(struct bcma_bus *bus)
++{
++	return bus->ops == &bcma_shim_ops;
++}
+ 
+ /* driver_chipcommon.c */
+ void bcma_core_chipcommon_early_init(struct bcma_drv_cc *cc);
+diff -ruN a/drivers/bcma/host_shim.c b/drivers/bcma/host_shim.c
+--- a/drivers/bcma/host_shim.c	1970-01-01 01:00:00.000000000 +0100
++++ b/drivers/bcma/host_shim.c	2026-11-24 00:47:14.221078390 +0100
+@@ -0,0 +1,439 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Broadcom specific AMBA
++ * Host for the BCM6362-class on-chip WLAN behind a SoC "SHIM" (BCM63268 / BCM6362).
++ *
++ * Written for the Comtrend VG-8054u v2 (BCM63169) from what the stock O2 kernel does
++ * (bcm63268_hw_init) and from hardware probing:
++ *   - power domain WLAN_PADS = 0x1000184c bit 13 (Linux switches it off as unused)
++ *   - clock WLAN_OCP = 0x10000004 bit 5, soft resets WLAN_SHIM/WLAN_UBUS = 0x10000010 bits 11/14
++ *   - SHIM at 0x10007000: MISC (FORCE_CLK_ON | MACRO_SOFT_RESET), CC/MAC control (= IOCTL),
++ *     CC/MAC status (~ IOST), and a mini enumeration ROM at +0x18 (no wrapper descriptors)
++ *   - AXI backplane at 0x10004000 (ChipCommon) / 0x10005000 (802.11 core), big-endian bus,
++ *     peripheral interrupt 7 (BCM63268_IRQ_WLAN)
++ * Load with: insmod bcma.ko shim=1
++ */
++#include <linux/module.h>
++#include <linux/io.h>
++#include <linux/delay.h>
++#include <linux/slab.h>
++#include <linux/platform_device.h>
++#include <linux/dma-mapping.h>
++#include <linux/firmware.h>
++#include <linux/etherdevice.h>
++#include <linux/netdevice.h>
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/irqdomain.h>
++#include <linux/bcma/bcma.h>
++#include "bcma_private.h"
++
++static int shim = -1;
++module_param(shim, int, 0444);
++MODULE_PARM_DESC(shim, "on-chip BCM6362-class WLAN: -1 = from device tree (default), 0 = off, 1 = on");
++static char *shim_sprom = "brcm/bcm6362-vg8054u-v2-sprom.bin";
++module_param(shim_sprom, charp, 0444);
++static int shim_trace;
++module_param(shim_trace, int, 0644);
++MODULE_PARM_DESC(shim_trace, "log this many IOCTL/RESET accesses (core control)");
++static char *shim_mac;
++module_param(shim_mac, charp, 0444);
++MODULE_PARM_DESC(shim_mac, "Wi-Fi MAC (default: eth0 MAC + 1)");
++
++#define PERF_PHYS	0x10000000
++#define  PERF_CLK	0x04
++#define  CLK_WLAN_OCP	BIT(5)
++#define  PERF_SRST	0x10
++#define  SRST_SHIM	BIT(11)
++#define  SRST_UBUS	BIT(14)
++#define MISC_IDDQ_PHYS	0x1000184c
++#define  PD_WLAN_PADS	BIT(13)
++#define SHIM_PHYS	0x10007000
++#define  SHIM_MISC	0x00
++#define   SHIM_FORCE_CLK_ON	BIT(2)
++#define   SHIM_MACRO_DISABLE	BIT(1)
++#define   SHIM_MACRO_RESET	BIT(0)
++#define  SHIM_CC_CTRL	0x08
++#define  SHIM_CC_STAT	0x0c
++#define  SHIM_MAC_CTRL	0x10
++#define  SHIM_MAC_STAT	0x14
++#define AXI_PHYS	0x10004000
++#define WLAN_HWIRQ	7
++
++#define SHIM_CTRL_RESET		BIT(16)	/* stock ub_core_disable/ub_core_reset */
++#define B43_IOST_2G_PHY		0x0001
++#define B43_IOST_FASTCLKA	0x0004
++
++struct bcma_shim {
++	struct bcma_bus bus;
++	struct platform_device *pdev;
++	void __iomem *shim;
++	u8 x16, x8;			/* byte-lane fixups for 16/8-bit accesses */
++	unsigned int irq;
++};
++static struct bcma_shim *bshim;
++
++static inline struct bcma_shim *to_shim(struct bcma_device *core)
++{
++	return container_of(core->bus, struct bcma_shim, bus);
++}
++
++/* ---- register access: native big-endian bus -> __raw_* (readl() would byte-swap here) ---- */
++static u8 bcma_shim_read8(struct bcma_device *core, u16 offset)
++{
++	return __raw_readb(core->io_addr + (offset ^ to_shim(core)->x8));
++}
++
++static u16 bcma_shim_read16(struct bcma_device *core, u16 offset)
++{
++	return __raw_readw(core->io_addr + (offset ^ to_shim(core)->x16));
++}
++
++static u32 bcma_shim_read32(struct bcma_device *core, u16 offset)
++{
++	return __raw_readl(core->io_addr + offset);
++}
++
++static void bcma_shim_write8(struct bcma_device *core, u16 offset, u8 value)
++{
++	__raw_writeb(value, core->io_addr + (offset ^ to_shim(core)->x8));
++	wmb();
++}
++
++static void bcma_shim_write16(struct bcma_device *core, u16 offset, u16 value)
++{
++	__raw_writew(value, core->io_addr + (offset ^ to_shim(core)->x16));
++	wmb();
++}
++
++static void bcma_shim_write32(struct bcma_device *core, u16 offset, u32 value)
++{
++	__raw_writel(value, core->io_addr + offset);
++	wmb();
++}
++
++#ifdef CONFIG_BCMA_BLOCKIO
++static void bcma_shim_block_read(struct bcma_device *core, void *buffer, size_t count,
++				 u16 offset, u8 reg_width)
++{
++	switch (reg_width) {
++	case sizeof(u8): {
++		u8 *buf = buffer;
++
++		while (count--)
++			*buf++ = bcma_shim_read8(core, offset);
++		break;
++	}
++	case sizeof(u16): {
++		__le16 *buf = buffer;
++
++		while (count >= 2) {
++			*buf++ = cpu_to_le16(bcma_shim_read16(core, offset));
++			count -= 2;
++		}
++		break;
++	}
++	case sizeof(u32): {
++		__le32 *buf = buffer;
++
++		while (count >= 4) {
++			*buf++ = cpu_to_le32(bcma_shim_read32(core, offset));
++			count -= 4;
++		}
++		break;
++	}
++	}
++}
++
++static void bcma_shim_block_write(struct bcma_device *core, const void *buffer, size_t count,
++				  u16 offset, u8 reg_width)
++{
++	switch (reg_width) {
++	case sizeof(u8): {
++		const u8 *buf = buffer;
++
++		while (count--)
++			bcma_shim_write8(core, offset, *buf++);
++		break;
++	}
++	case sizeof(u16): {
++		const __le16 *buf = buffer;
++
++		while (count >= 2) {
++			bcma_shim_write16(core, offset, le16_to_cpu(*buf++));
++			count -= 2;
++		}
++		break;
++	}
++	case sizeof(u32): {
++		const __le32 *buf = buffer;
++
++		while (count >= 4) {
++			bcma_shim_write32(core, offset, le32_to_cpu(*buf++));
++			count -= 4;
++		}
++		break;
++	}
++	}
++}
++#endif
++
++/* ---- agent (wrapper) registers: this backplane has none, the SHIM provides IOCTL/IOST ---- */
++static u32 bcma_shim_aread32(struct bcma_device *core, u16 offset)
++{
++	struct bcma_shim *s = to_shim(core);
++	bool mac = core->id.id == BCMA_CORE_80211;
++	u32 v;
++
++	switch (offset) {
++	case BCMA_IOCTL:
++		return __raw_readl(s->shim + (mac ? SHIM_MAC_CTRL : SHIM_CC_CTRL));
++	case BCMA_IOST:
++		v = __raw_readl(s->shim + (mac ? SHIM_MAC_STAT : SHIM_CC_STAT));
++		if (mac)	/* 2.4 GHz-only N-PHY; keep DMA64 / fast clock available */
++			v = (v & (BCMA_IOST_DMA64 | B43_IOST_FASTCLKA)) | B43_IOST_2G_PHY;
++		return v;
++	case BCMA_RESET_CTL:
++		v = __raw_readl(s->shim + (mac ? SHIM_MAC_CTRL : SHIM_CC_CTRL));
++		return (v & SHIM_CTRL_RESET) ? BCMA_RESET_CTL_RESET : 0;
++	default:
++		return 0;
++	}
++}
++
++static void bcma_shim_awrite32(struct bcma_device *core, u16 offset, u32 value)
++{
++	struct bcma_shim *s = to_shim(core);
++	bool mac = core->id.id == BCMA_CORE_80211;
++	void __iomem *ctrl = s->shim + (mac ? SHIM_MAC_CTRL : SHIM_CC_CTRL);
++	u32 old = __raw_readl(ctrl), new = old;
++
++	/* the SHIM control register is IOCTL in bits 0-15 + core reset in bit 16 */
++	switch (offset) {
++	case BCMA_IOCTL:
++		new = (old & SHIM_CTRL_RESET) | (value & 0xffff);
++		break;
++	case BCMA_RESET_CTL:
++		new = (value & BCMA_RESET_CTL_RESET) ? old | SHIM_CTRL_RESET : old & ~SHIM_CTRL_RESET;
++		break;
++	default:
++		return;
++	}
++	__raw_writel(new, ctrl);
++	wmb();
++	if (shim_trace > 0) {
++		shim_trace--;
++		pr_info("bcma-shim: %s %s %04x: ctrl %05x -> %05x (reads %05x)\n", mac ? "mac" : "cc",
++			offset == BCMA_IOCTL ? "IOCTL" : "RESET", value, old, new, __raw_readl(ctrl));
++	}
++}
++
++const struct bcma_host_ops bcma_shim_ops = {
++	.read8		= bcma_shim_read8,
++	.read16		= bcma_shim_read16,
++	.read32		= bcma_shim_read32,
++	.write8		= bcma_shim_write8,
++	.write16	= bcma_shim_write16,
++	.write32	= bcma_shim_write32,
++#ifdef CONFIG_BCMA_BLOCKIO
++	.block_read	= bcma_shim_block_read,
++	.block_write	= bcma_shim_block_write,
++#endif
++	.aread32	= bcma_shim_aread32,
++	.awrite32	= bcma_shim_awrite32,
++};
++
++unsigned int bcma_shim_irq(struct bcma_bus *bus)
++{
++	return bshim && bus == &bshim->bus ? bshim->irq : 0;
++}
++
++/* ---- SPROM: stock /etc/wlan/bcm6362_map.bin + the stock BpUpdateWirelessSromMap patches ---- */
++static int bcma_shim_get_sprom(struct bcma_bus *bus, struct ssb_sprom *out)
++{
++	const struct firmware *fw;
++	struct net_device *eth;
++	u16 *w;
++	int i, err;
++
++	if (!bshim || bus != &bshim->bus)
++		return -ENOENT;
++	err = request_firmware(&fw, shim_sprom, bus->dev);
++	if (err)
++		return err;
++	if (fw->size < SSB_SPROMSIZE_WORDS_R4 * 2) {
++		release_firmware(fw);
++		return -EINVAL;
++	}
++	w = kcalloc(SSB_SPROMSIZE_WORDS_R4, sizeof(u16), GFP_KERNEL);
++	if (!w) {
++		release_firmware(fw);
++		return -ENOMEM;
++	}
++	for (i = 0; i < SSB_SPROMSIZE_WORDS_R4; i++)
++		w[i] = (fw->data[2 * i] << 8) | fw->data[2 * i + 1];
++	release_firmware(fw);
++	bcma_sprom_extract_r8(bus, w);
++	out->revision = w[SSB_SPROMSIZE_WORDS_R4 - 1] & SSB_SPROM_REVISION_REV;
++	kfree(w);
++
++	if (shim_mac && mac_pton(shim_mac, out->il0mac)) {
++		/* given */
++	} else if ((eth = dev_get_by_name(&init_net, "eth0"))) {
++		ether_addr_copy(out->il0mac, eth->dev_addr);
++		dev_put(eth);
++		eth_addr_inc(out->il0mac);
++	} else {
++		eth_random_addr(out->il0mac);
++	}
++	bcma_info(bus, "SPROM rev %u from %s, board rev 0x%04x, ant 0x%x, mac %pM\n",
++		  out->revision, shim_sprom, out->board_rev, out->ant_available_bg, out->il0mac);
++	return 0;
++}
++
++static void bcma_shim_power(void __iomem *s, bool on)
++{
++	void __iomem *perf = ioremap(PERF_PHYS, 0x20);
++	void __iomem *iddq = ioremap(MISC_IDDQ_PHYS, 4);
++	u32 v;
++
++	if (!perf || !iddq)
++		goto out;
++	if (!on) {
++		__raw_writel(0, s + SHIM_MAC_CTRL);
++		__raw_writel(SHIM_MACRO_DISABLE | SHIM_MACRO_RESET, s + SHIM_MISC);
++		goto out;
++	}
++	__raw_writel(__raw_readl(iddq) & ~PD_WLAN_PADS, iddq);
++	mdelay(10);
++	__raw_writel(__raw_readl(perf + PERF_CLK) | CLK_WLAN_OCP, perf + PERF_CLK);
++	mdelay(10);
++	v = __raw_readl(perf + PERF_SRST);
++	__raw_writel(v & ~(SRST_SHIM | SRST_UBUS), perf + PERF_SRST);
++	mdelay(1);
++	__raw_writel(v | SRST_SHIM | SRST_UBUS, perf + PERF_SRST);
++	mdelay(1);
++	__raw_writel(SHIM_FORCE_CLK_ON | SHIM_MACRO_RESET, s + SHIM_MISC);
++	mdelay(1);
++	__raw_writel(0, s + SHIM_MISC);
++	__raw_writel(BCMA_IOCTL_CLK, s + SHIM_MAC_CTRL);
++	mdelay(1);
++out:
++	if (iddq)
++		iounmap(iddq);
++	if (perf)
++		iounmap(perf);
++}
++
++static unsigned int bcma_shim_map_irq(void)
++{
++	struct device_node *np = of_find_compatible_node(NULL, NULL, "brcm,bcm6345-l1-intc");
++	struct of_phandle_args args = { .np = np, .args_count = 1, .args = { WLAN_HWIRQ } };
++	unsigned int irq = 0;
++
++	if (np) {
++		irq = irq_create_of_mapping(&args);
++		of_node_put(np);
++	}
++	return irq;
++}
++
++int bcma_host_shim_init(void)
++{
++	struct bcma_shim *s;
++	struct bcma_bus *bus;
++	u32 id, w;
++	u16 h;
++	u8 b;
++	int err;
++
++	if (shim < 0) {
++		struct device_node *np;
++
++		/* boards with the WLAN block wired up declare it */
++		np = of_find_compatible_node(NULL, NULL, "brcm,bcm63268-wlan-shim");
++		shim = np && of_device_is_available(np);
++		of_node_put(np);
++	}
++	if (!shim)
++		return 0;
++	s = kzalloc(sizeof(*s), GFP_KERNEL);
++	if (!s)
++		return -ENOMEM;
++	bus = &s->bus;
++	s->shim = ioremap(SHIM_PHYS, 0x40);
++	bus->mmio = ioremap(AXI_PHYS, BCMA_CORE_SIZE);
++	if (!s->shim || !bus->mmio) {
++		err = -ENOMEM;
++		goto err_map;
++	}
++	bcma_shim_power(s->shim, true);
++
++	/* byte lanes: ChipCommon ID read as 32 / 16 / 8 bit */
++	w = __raw_readl(bus->mmio);
++	h = __raw_readw(bus->mmio);
++	b = __raw_readb(bus->mmio);
++	s->x16 = (h == (w & 0xffff)) ? 0 : 2;
++	for (s->x8 = 0; s->x8 < 4; s->x8++)	/* which byte address returns bits 7:0 */
++		if (__raw_readb(bus->mmio + s->x8) == (w & 0xff))
++			break;
++	if (s->x8 == 4)
++		s->x8 = 3;
++	pr_info("bcma-shim: ChipCommon id %08x, 16-bit lane xor %u, 8-bit lane xor %u\n",
++		w, s->x16, s->x8);
++	id = w & 0xffff;
++	if (id != 0x6362) {
++		pr_err("bcma-shim: unexpected chip %04x, giving up\n", id);
++		err = -ENODEV;
++		goto err_pwr;
++	}
++
++	s->pdev = platform_device_register_simple("bcma-shim", -1, NULL, 0);
++	if (IS_ERR(s->pdev)) {
++		err = PTR_ERR(s->pdev);
++		goto err_pwr;
++	}
++	dma_coerce_mask_and_coherent(&s->pdev->dev, DMA_BIT_MASK(32));
++	s->irq = bcma_shim_map_irq();
++	pr_info("bcma-shim: WLAN irq %u\n", s->irq);
++
++	bus->dev = &s->pdev->dev;
++	bus->hosttype = BCMA_HOSTTYPE_SOC;
++	bus->ops = &bcma_shim_ops;
++	bshim = s;
++	bcma_arch_register_fallback_sprom(bcma_shim_get_sprom);
++
++	bcma_init_bus(bus);
++	err = bcma_bus_register(bus);
++	if (err)
++		goto err_pdev;
++	return 0;
++
++err_pdev:
++	bshim = NULL;
++	platform_device_unregister(s->pdev);
++err_pwr:
++	bcma_shim_power(s->shim, false);
++err_map:
++	if (bus->mmio)
++		iounmap(bus->mmio);
++	if (s->shim)
++		iounmap(s->shim);
++	kfree(s);
++	return err;
++}
++
++void bcma_host_shim_exit(void)
++{
++	struct bcma_shim *s = bshim;
++
++	if (!s)
++		return;
++	bcma_bus_unregister(&s->bus);
++	bshim = NULL;
++	platform_device_unregister(s->pdev);
++	bcma_shim_power(s->shim, false);
++	iounmap(s->bus.mmio);
++	iounmap(s->shim);
++	kfree(s);
++}
+diff -ruN a/drivers/bcma/main.c b/drivers/bcma/main.c
+--- a/drivers/bcma/main.c	2026-11-24 00:46:54.248849583 +0100
++++ b/drivers/bcma/main.c	2026-11-24 00:46:54.355815497 +0100
+@@ -219,6 +219,8 @@
+ 	case BCMA_HOSTTYPE_PCI:
+ 		return bus->host_pci->irq;
+ 	case BCMA_HOSTTYPE_SOC:
++		if (bcma_is_shim(bus))
++			return num == 0 ? bcma_shim_irq(bus) : 0;
+ 		if (bus->drv_mips.core && num == 0) {
+ 			mips_irq = bcma_core_mips_irq(core);
+ 			return mips_irq <= 4 ? mips_irq + 2 : 0;
+@@ -247,6 +249,8 @@
+ 		bcma_of_fill_device(bus->dev, core);
+ 		dma_coerce_mask_and_coherent(dev, bus->dev->coherent_dma_mask);
+ 	}
++	if (bcma_is_shim(bus))
++		core->irq = bcma_shim_irq(bus);
+ 
+ 	switch (bus->hosttype) {
+ 	case BCMA_HOSTTYPE_PCI:
+@@ -406,7 +410,7 @@
+ 		bcma_core_pci_early_init(&bus->drv_pci[0]);
+ 	}
+ 
+-	if (bus->dev)
++	if (bus->dev && bus->dev->of_node)
+ 		of_platform_default_populate(bus->dev->of_node, NULL, bus->dev);
+ 
+ 	/* Cores providing flash access go before SPROM init */
+@@ -692,6 +696,11 @@
+ 		err = 0;
+ 	}
+ #endif
++	err = bcma_host_shim_init();
++	if (err) {
++		pr_err("SHIM (on-chip WLAN) host initialization failed: %d\n", err);
++		err = 0;
++	}
+ 
+ 	return err;
+ }
+@@ -699,6 +708,7 @@
+ 
+ static void __exit bcma_modexit(void)
+ {
++	bcma_host_shim_exit();
+ #ifdef CONFIG_BCMA_HOST_PCI
+ 	bcma_host_pci_exit();
+ #endif
+diff -ruN a/drivers/bcma/scan.c b/drivers/bcma/scan.c
+--- a/drivers/bcma/scan.c	2025-07-17 18:30:55.000000000 +0200
++++ b/drivers/bcma/scan.c	2026-11-24 00:46:54.363739856 +0100
+@@ -143,6 +143,8 @@
+ 
+ static u32 bcma_scan_read32(struct bcma_bus *bus, u16 offset)
+ {
++	if (bcma_is_shim(bus))
++		return __raw_readl(bus->mmio + offset);
+ 	return readl(bus->mmio + offset);
+ }
+ 
+@@ -155,7 +157,7 @@
+ 
+ static u32 bcma_erom_get_ent(struct bcma_bus *bus, u32 __iomem **eromptr)
+ {
+-	u32 ent = readl(*eromptr);
++	u32 ent = bcma_is_shim(bus) ? __raw_readl(*eromptr) : readl(*eromptr);
+ 	(*eromptr)++;
+ 	return ent;
+ }
+@@ -309,7 +311,7 @@
+ 	/* check if component is a core at all */
+ 	if (wrappers[0] + wrappers[1] == 0) {
+ 		/* Some specific cores don't need wrappers */
+-		switch (core->id.id) {
++		switch (bcma_is_shim(bus) ? BCMA_CORE_PMU : core->id.id) {
+ 		case BCMA_CORE_4706_MAC_GBIT_COMMON:
+ 		case BCMA_CORE_NS_CHIPCOMMON_B:
+ 		case BCMA_CORE_PMU:
+@@ -513,6 +515,12 @@
+ 			  core->id.class);
+ 
+ 		list_add_tail(&core->list, &bus->cores);
++
++		/* the SHIM mini-EROM has no end marker: stop at the advertised core count */
++		if (bcma_is_shim(bus) && bus->nr_cores >=
++		    ((bcma_scan_read32(bus, BCMA_CC_ID) & BCMA_CC_ID_NRCORES) >>
++		     BCMA_CC_ID_NRCORES_SHIFT))
++			break;
+ 	}
+ 
+ 	err = 0;
+diff -ruN a/drivers/bcma/sprom.c b/drivers/bcma/sprom.c
+--- a/drivers/bcma/sprom.c	2026-11-24 00:46:54.237178410 +0100
++++ b/drivers/bcma/sprom.c	2026-11-24 00:46:54.367926602 +0100
+@@ -223,7 +223,7 @@
+ 	return (s8)gain;
+ }
+ 
+-static void bcma_sprom_extract_r8(struct bcma_bus *bus, const u16 *sprom)
++void bcma_sprom_extract_r8(struct bcma_bus *bus, const u16 *sprom)
+ {
+ 	u16 v, o;
+ 	int i;
