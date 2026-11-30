@@ -38,6 +38,30 @@ define Device/comtrend_vg-8050
 endef
 TARGET_DEVICES += comtrend_vg-8050
 
+define Device/comtrend_vg-8054u-v2
+  $(Device/bcm63xx-nand)
+  DEVICE_VENDOR := Comtrend
+  DEVICE_MODEL := VG-8054u
+  DEVICE_VARIANT := v2
+  CHIP_ID := 63268
+  SOC := bcm63169
+  CFE_RAM_FILE := comtrend,vg-8050/cferam.000
+  CFE_RAM_JFFS2_NAME := cferam.000
+  BLOCKSIZE := 128k
+  PAGESIZE := 2048
+  SUBPAGESIZE := 512
+  VID_HDR_OFFSET := 2048
+  DEVICE_PACKAGES += $(USB2_PACKAGES) \
+    kmod-leds-bcm6328 kmod-bcma kmod-brcmsmac wpad-basic-mbedtls \
+    kmod-fap luci-app-fap vg8054u-v2-base
+  CFE_WFI_FLASH_TYPE := 3
+  CFE_WFI_VERSION := 0x5732
+  # same board family; owners usually start from the VG-8050 image.
+  # comtrend,vg-8054u is the name earlier builds of this tree used.
+  SUPPORTED_DEVICES += comtrend,vg-8050 comtrend,vg-8054u
+endef
+TARGET_DEVICES += comtrend_vg-8054u-v2
+
 define Device/comtrend_vr-3032u
   $(Device/bcm63xx-nand)
   DEVICE_VENDOR := Comtrend

@@ -6,6 +6,14 @@
 board_config_update
 
 case "$(board_name)" in
+comtrend,vg-8054u-v2)
+	for i in 1 2 3 4; do
+		ucidef_set_led_netdev "lan$i" "LAN$i" "green:lan$i" "lan$i" "link tx rx"
+	done
+	ucidef_set_led_netdev "wan" "WAN" "green:wan" "wan" "link tx rx"
+	ucidef_set_led_netdev "internet" "Internet" "green:internet" "wan" "link tx rx"
+	ucidef_set_led_usbport "usb" "USB" "green:usb" "usb1-port1" "usb2-port1"
+	;;
 comtrend,vr-3032u)
 	ucidef_set_led_usbport "usb" "USB" "green:usb" "usb1-port1" "usb2-port1"
 	;;
