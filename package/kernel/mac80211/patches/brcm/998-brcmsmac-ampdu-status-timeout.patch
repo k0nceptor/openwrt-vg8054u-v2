@@ -1,0 +1,44 @@
+Subject: [PATCH] brcmsmac: do not lose an A-MPDU whose second status word is late
+
+brcms_c_ampdu_dotxstatus() waits up to 10 us for the second half of the
+tx status (the block-ack bitmap) and simply returns when it does not
+come. The frames of that A-MPDU are already off the DMA ring at that
+point: nobody frees them, reports them to mac80211 or retries them.
+
+Go on without the bitmap instead, as if nothing had been acknowledged,
+so the frames take the normal retry path.
+
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmsmac/ampdu.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmsmac/ampdu.c
+@@ -1003,16 +1003,25 @@ brcms_c_ampdu_dotxstatus(struct ampdu_in
+ 
+ 		/* wait till the next 8 bytes of txstatus is available */
+ 		s1 = bcma_read32(wlc->hw->d11core, D11REGOFFS(frmtxstatus));
+-		while ((s1 & TXS_V) == 0) {
++		while ((s1 & TXS_V) == 0 && status_delay++ < 10) {
+ 			udelay(1);
+-			status_delay++;
+-			if (status_delay > 10)
+-				return; /* error condition */
+ 			s1 = bcma_read32(wlc->hw->d11core,
+ 					 D11REGOFFS(frmtxstatus));
+ 		}
+ 
+-		s2 = bcma_read32(wlc->hw->d11core, D11REGOFFS(frmtxstatus2));
++		if (s1 & TXS_V) {
++			s2 = bcma_read32(wlc->hw->d11core,
++					 D11REGOFFS(frmtxstatus2));
++		} else {
++			/*
++			 * The block-ack bitmap never came. The frames are
++			 * already off the ring, so they must not be dropped
++			 * on the floor here: go on as if nothing was acked
++			 * and let them be retried.
++			 */
++			txs->status &= ~TX_STATUS_ACK_RCV;
++			s1 = 0;
++		}
+ 	}
+ 
+ 	if (scb) {

@@ -1,0 +1,60 @@
+Subject: [PATCH] brcmsmac: 24 frames per A-MPDU for two streams
+
+Every A-MPDU pays for a preamble, a backoff, possibly RTS/CTS and a
+block ack. With 16 frames of 1500 bytes at MCS 15 that is a noticeable
+share of the airtime. Measured on a BCM6362 AP with one 2x2 client close
+by, UDP flood, settings interleaved every 4 s, sender-side window limit
+48: 16 frames 7480 frames/s, 24 frames 8030, 32 frames 7890. TCP
+download on the same link 70 -> 79 Mbit/s.
+
+The number lives in two places: brcms_ops_sta_add() sets 16 again for
+every station. Define it once in ampdu.h and use it there too.
+
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmsmac/ampdu.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmsmac/ampdu.c
+@@ -62,9 +62,6 @@
+ 
+ #define AMPDU_DELIMITER_LEN	4
+ 
+-/* max allowed number of mpdus in an ampdu (2 streams) */
+-#define AMPDU_NUM_MPDU		16
+-
+ /*
+  * Block-ack window, sender side. The receiver only takes frames inside a
+  * window of 64 sequence numbers that starts at the oldest frame it still
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmsmac/ampdu.h
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmsmac/ampdu.h
+@@ -18,6 +18,13 @@
+ #define _BRCM_AMPDU_H_
+ 
+ /*
++ * max allowed number of mpdus in an ampdu (2 streams). 24 instead of 16
++ * spends less of the air on preambles, backoff and block acks: about 7 %
++ * more frames per second to a peer at MCS 15.
++ */
++#define AMPDU_NUM_MPDU		24
++
++/*
+  * Data structure representing an in-progress session for accumulating
+  * frames for AMPDU.
+  *
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmsmac/mac80211_if.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmsmac/mac80211_if.c
+@@ -35,6 +35,7 @@
+ #include "ucode_loader.h"
+ #include "mac80211_if.h"
+ #include "main.h"
++#include "ampdu.h"
+ #include "debug.h"
+ #include "led.h"
+ 
+@@ -812,7 +813,7 @@ brcms_ops_sta_add(struct ieee80211_hw *h
+ 	brcms_c_init_scb(scb);
+ 
+ 	wl->pub->global_ampdu = &(scb->scb_ampdu);
+-	wl->pub->global_ampdu->max_pdu = 16;
++	wl->pub->global_ampdu->max_pdu = AMPDU_NUM_MPDU;
+ 
+ 	/*
+ 	 * minstrel_ht initiates addBA on our behalf by calling

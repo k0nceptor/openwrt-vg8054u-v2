@@ -1,0 +1,99 @@
+Subject: [PATCH] brcmsmac: hand out frames buffered for a sleeping station
+
+brcmsmac uses the mac80211 intermediate queues but has no
+release_buffered_frames handler. When a station in power save polls for
+its frames (PS-Poll or a U-APSD trigger) while they sit in those queues,
+mac80211 opens a service period and expects the driver to send them and
+to end the period. Nobody does, the period stays open, and the station
+gets nothing more until it leaves power save.
+
+Dequeue up to the requested number of frames, mark all but the last
+with More Data and let the last one end the service period by its tx
+status. With nothing to send, end the period right away.
+
+---
+--- a/drivers/net/wireless/broadcom/brcm80211/brcmsmac/mac80211_if.c
++++ b/drivers/net/wireless/broadcom/brcm80211/brcmsmac/mac80211_if.c
+@@ -419,6 +419,74 @@ static void brcms_ops_tx(struct ieee8021
+ 	spin_unlock_bh(&wl->lock);
+ }
+ 
++/* one frame of a service period: the station stays asleep, send it anyway */
++static void brcms_ps_tx(struct ieee80211_hw *hw,
++			struct ieee80211_tx_control *control,
++			struct sk_buff *skb, bool more)
++{
++	struct ieee80211_hdr *hdr = (struct ieee80211_hdr *)skb->data;
++
++	if (more)
++		hdr->frame_control |= cpu_to_le16(IEEE80211_FCTL_MOREDATA);
++	else
++		hdr->frame_control &= ~cpu_to_le16(IEEE80211_FCTL_MOREDATA);
++	IEEE80211_SKB_CB(skb)->control.flags |= IEEE80211_TX_CTRL_PS_RESPONSE;
++	brcms_ops_tx(hw, control, skb);
++}
++
++/*
++ * Frames can wait in the mac80211 queues of a station that dozed off. On a
++ * PS-Poll or U-APSD trigger mac80211 opens a service period and counts on
++ * the driver to hand those frames out and to end the period. With no handler
++ * the period never ends, and the station gets nothing more until it wakes up
++ * for good.
++ */
++static void brcms_ops_release_buffered_frames(struct ieee80211_hw *hw,
++					      struct ieee80211_sta *sta,
++					      u16 tids, int num_frames,
++					      enum ieee80211_frame_release_type reason,
++					      bool more_data)
++{
++	struct ieee80211_tx_control control = { .sta = sta };
++	struct sk_buff *skb, *last = NULL;
++	struct ieee80211_hdr *hdr;
++	unsigned long left = 0, n;
++	int tid;
++
++	for (tid = 0; tid < IEEE80211_NUM_TIDS; tid++) {
++		struct ieee80211_txq *txq = sta->txq[tid];
++
++		if (!txq || !(tids & BIT(tid)))
++			continue;
++		while (num_frames && (skb = ieee80211_tx_dequeue(hw, txq))) {
++			if (last)
++				brcms_ps_tx(hw, &control, last, true);
++			last = skb;
++			num_frames--;
++		}
++		ieee80211_txq_get_depth(txq, &n, NULL);
++		left += n;
++	}
++
++	if (!last) {
++		/* nothing to hand out: the queue is stopped, or empty by now */
++		if (reason == IEEE80211_FRAME_RELEASE_UAPSD)
++			ieee80211_send_eosp_nullfunc(sta, fls(tids) - 1);
++		else
++			ieee80211_sta_eosp(sta);
++		return;
++	}
++
++	/* the last frame ends the period, by its tx status */
++	hdr = (struct ieee80211_hdr *)last->data;
++	if (reason == IEEE80211_FRAME_RELEASE_UAPSD &&
++	    ieee80211_is_data_qos(hdr->frame_control))
++		*ieee80211_get_qos_ctl(hdr) |= IEEE80211_QOS_CTL_EOSP;
++	IEEE80211_SKB_CB(last)->flags |= IEEE80211_TX_STATUS_EOSP |
++					 IEEE80211_TX_CTL_REQ_TX_STATUS;
++	brcms_ps_tx(hw, &control, last, more_data || left);
++}
++
+ static int brcms_ops_start(struct ieee80211_hw *hw)
+ {
+ 	struct brcms_info *wl = hw->priv;
+@@ -985,6 +1053,7 @@ static const struct ieee80211_ops brcms_
+ 	.get_tsf = brcms_ops_get_tsf,
+ 	.set_tsf = brcms_ops_set_tsf,
+ 	.set_tim = brcms_ops_beacon_set_tim,
++	.release_buffered_frames = brcms_ops_release_buffered_frames,
+ };
+ 
+ void brcms_dpc(struct tasklet_struct *t)
