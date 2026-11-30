@@ -3,8 +3,8 @@
 This branch is OpenWrt **v25.12.6** plus a few commits that add the **Comtrend VG-8054u v2**
 (O2 CZ, BCM63169). It is not part of OpenWrt and not submitted upstream.
 
-- Written with AI assistance (Claude), tested on one router.
-- No warranty. Only flash it if you can recover over serial.
+- Written with AI assistance (Claude), tested on two routers.
+- No warranty. If an install goes wrong, a serial console (J305, 115200 8N1) is the way back in.
 - Not maintained. Anyone may use, fix, rebase or upstream any of it (GPL-2.0).
 
 ## What the commits add
@@ -18,19 +18,42 @@ This branch is OpenWrt **v25.12.6** plus a few commits that add the **Comtrend V
 
 `git log v25.12.6..` lists every change.
 
-## Firmware not included
+## Install
 
-The FAP firmware and the Wi-Fi microcode are Broadcom's, so they are not in this repo.
-Cut them out of your own O2 stock firmware (unpacked rootfs, e.g. `binwalk -e`), the way
-`b43-fwcutter` does for b43:
+From the stock O2 firmware, no serial console needed:
+
+1. Give the PC the address 192.168.1.2/24 and connect it to a LAN port.
+2. Power off. Hold the reset pinhole, power on, keep holding for about 20 seconds.
+3. Open `http://192.168.1.1` (CFE's "Update Software" page) and upload the `...-squashfs-cfe.bin` image.
+4. Wait. The router restarts by itself; the first boot can sit quiet for a few minutes.
+
+CFE writes the image into the flash slot the stock firmware is not running from, so the stock
+firmware stays in the other one. Later upgrades from inside OpenWrt use the `sysupgrade.bin`.
+Do not install through CFE a second time unless you mean to: that overwrites the stock slot.
+
+## Broadcom firmware
+
+The FAP firmware and the Wi-Fi microcode are Broadcom's and are not in this repo. On the first
+boot OpenWrt mounts the stock firmware in the other slot read-only and cuts them out
+(`vg8054u-v2-fwcut`, results checked against the tested build). They land in `/lib/firmware/`
+and survive sysupgrade. Nothing to do by hand.
+
+If the stock slot is gone, cut them on a PC from an unpacked stock rootfs and copy them over:
 
 ```
 package/vg8054u-v2/firmware/vg8054u-v2-fwcutter -w fw path/to/stock-rootfs
 ```
 
-It needs only python3, checks every file against the tested build and prints the `scp`
-command. On the router the files live in `/lib/firmware/` and survive sysupgrade.
-Without them the router works as plain OpenWrt: no Wi-Fi, no hardware offload.
+Without the files the router works as plain OpenWrt: no Wi-Fi, no hardware offload.
+
+## Back to the stock firmware
+
+```
+vg8054u-v2-stock -y
+```
+
+then pull the power plug and plug it back in. It makes CFE boot the stock firmware still sitting
+in the other slot. To return to OpenWrt, install it again as above.
 
 ## Build
 
@@ -49,8 +72,11 @@ Rebase the commits onto the new tag: `git rebase --onto v25.12.N v25.12.6`.
 
 ## Known limits
 
-- Tested on one unit, as the main router on a 500/500 PPPoE (VLAN) line. IPv6 was not tested.
+- Tested on two units: one as the main router on a 500/500 PPPoE (VLAN) line, one for the install,
+  first boot and return to stock in both flash slot layouts. IPv6 was not tested.
+- Only the O2 CZ firmware SB01-S412TO2-C02_R01_A03 was tried; the firmware cut refuses anything else.
 - DSL modem and phone ports are not supported.
+- `sysupgrade` was only used with OpenWrt in the first flash slot.
 - The Wi-Fi `txpower` setting is ignored; the radio uses the power from the board's SROM data.
 - A few hundred offloaded flows per FAP core; anything beyond that takes the normal software path.
 - If a FAP core stops answering, the other core takes over its traffic; if both stop, forwarding continues in software.
