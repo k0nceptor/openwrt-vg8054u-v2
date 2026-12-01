@@ -74,11 +74,13 @@ Rebase the commits onto the new tag: `git rebase --onto v25.12.N v25.12.6`.
 ## Known limits
 
 - Tested on two units: one as the main router on a 500/500 PPPoE (VLAN) line, one for the install,
-  first boot, sysupgrade and return to stock in both flash slot layouts. IPv6 was not tested.
+  first boot, sysupgrade and return to stock in both flash slot layouts.
 - Only the O2 CZ firmware SB01-S412TO2-C02_R01_A03 was tried; the firmware cut refuses anything else.
 - The phone (FXS) ports are not supported.
-- The Internet LED blinks on traffic and does not show whether the connection is up.
-- USB ports and the reset and WPS buttons are detected but were not tested.
+- IPv6 works (tried over PPPoE with a delegated prefix) but is not offloaded: it is routed in
+  software, about 70-100 Mbit/s.
+- The Internet LED follows the WAN port, not the PPPoE session.
+- USB storage needs `kmod-usb-storage` and a filesystem package installed.
 - The Wi-Fi `txpower` setting is ignored; the radio uses the power from the board's SROM data.
 - A few hundred offloaded flows per FAP core; anything beyond that takes the normal software path.
 - The FAP matches flows by arrival port and addresses only, and the four LAN jacks are one arrival
