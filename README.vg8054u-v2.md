@@ -5,7 +5,7 @@ This branch is OpenWrt **v25.12.6** plus a few commits that add the **Comtrend V
 
 - Written with AI assistance (Claude), tested on two routers.
 - No warranty. If an install goes wrong, a serial console (J305, 115200 8N1) is the way back in.
-- Not maintained. Anyone may use, fix, rebase or upstream any of it (GPL-2.0).
+- Hobby project. Fixes happen when I get to them, no promises. Anyone may use, fix, rebase or upstream any of it (GPL-2.0).
 
 ## What the commits add
 
@@ -76,7 +76,9 @@ Rebase the commits onto the new tag: `git rebase --onto v25.12.N v25.12.6`.
 - Tested on two units: one as the main router on a 500/500 PPPoE (VLAN) line, one for the install,
   first boot, sysupgrade and return to stock in both flash slot layouts. IPv6 was not tested.
 - Only the O2 CZ firmware SB01-S412TO2-C02_R01_A03 was tried; the firmware cut refuses anything else.
-- DSL modem and phone ports are not supported.
+- The phone (FXS) ports are not supported.
+- The Internet LED blinks on traffic and does not show whether the connection is up.
+- USB ports and the reset and WPS buttons are detected but were not tested.
 - The Wi-Fi `txpower` setting is ignored; the radio uses the power from the board's SROM data.
 - A few hundred offloaded flows per FAP core; anything beyond that takes the normal software path.
 - The FAP matches flows by arrival port and addresses only, and the four LAN jacks are one arrival
